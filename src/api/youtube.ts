@@ -329,7 +329,13 @@ export async function fetchUpNextRadio(videoId: string): Promise<Track[]> {
 
 export async function resolveTrackStream(
   videoId: string,
-  opts?: { refresh?: boolean; excludeClient?: string },
+  opts?: {
+    refresh?: boolean;
+    excludeClient?: string;
+    title?: string;
+    artist?: string;
+    durationMs?: number;
+  },
 ): Promise<ResolvedStream> {
   if (isTauri()) {
     return tauriInvoke<ResolvedStream>('yt_resolve_stream', { videoId });
@@ -337,6 +343,9 @@ export async function resolveTrackStream(
   const qs = new URLSearchParams({ videoId });
   if (opts?.refresh) qs.set('refresh', '1');
   if (opts?.excludeClient) qs.set('exclude', opts.excludeClient);
+  if (opts?.title) qs.set('title', opts.title);
+  if (opts?.artist) qs.set('artist', opts.artist);
+  if (opts?.durationMs && opts.durationMs > 0) qs.set('durationMs', String(opts.durationMs));
   const res = await fetch(`/api/yt/stream?${qs.toString()}`);
   const data = (await res.json()) as ResolvedStream & { error?: string };
   if (!res.ok || data.error) {

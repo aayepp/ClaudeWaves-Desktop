@@ -122,6 +122,8 @@ export function usePlayer(
   const activeStreamClientRef = useRef<string | undefined>(undefined);
   const errorRetryCountRef = useRef(0);
   const errorRetryTimerRef = useRef<number | null>(null);
+  const autoSkipTimerRef = useRef<number | null>(null);
+  const consecutiveResolveFailuresRef = useRef(0);
   const lastPlayStartedAtRef = useRef<number>(0);
   const suppressErrorRef = useRef(false);
   const crossfadeRef = useRef(crossfadeSec);
@@ -373,6 +375,7 @@ export function usePlayer(
       if (audioCtxRef.current?.state === 'suspended') {
         audioCtxRef.current.resume().catch(() => {});
       }
+      consecutiveResolveFailuresRef.current = 0;
       if (errorRetryCountRef.current > 0 && performance.now() - lastPlayStartedAtRef.current > 3000) {
         errorRetryCountRef.current = 0;
       }
@@ -478,6 +481,10 @@ export function usePlayer(
       if (errorRetryTimerRef.current !== null) {
         window.clearTimeout(errorRetryTimerRef.current);
         errorRetryTimerRef.current = null;
+      }
+      if (autoSkipTimerRef.current !== null) {
+        window.clearTimeout(autoSkipTimerRef.current);
+        autoSkipTimerRef.current = null;
       }
       suppressErrorRef.current = true;
       navigator.mediaDevices?.removeEventListener?.('devicechange', refreshOutputDevices);
@@ -785,6 +792,10 @@ export function usePlayer(
         window.clearTimeout(errorRetryTimerRef.current);
         errorRetryTimerRef.current = null;
       }
+      if (autoSkipTimerRef.current !== null) {
+        window.clearTimeout(autoSkipTimerRef.current);
+        autoSkipTimerRef.current = null;
+      }
       if (!isAutoRetry) {
         errorRetryCountRef.current = 0;
       }
@@ -842,6 +853,9 @@ export function usePlayer(
           : await resolveTrackStream(track.videoId, {
               refresh: opts?.forceRefresh,
               excludeClient: opts?.excludeClient,
+              title: track.title,
+              artist: track.artist,
+              durationMs: track.durationMs,
             });
         if (requestTokenRef.current !== token) {
           initialSeekLockRef.current = false;
@@ -921,6 +935,40 @@ export function usePlayer(
         initialSeekLockRef.current = false;
         if (requestTokenRef.current !== token) return;
         const msg = err instanceof Error ? err.message : 'Failed to resolve stream';
+        consecutiveResolveFailuresRef.current += 1;
+
+        const shouldAutoSkip =
+          queue.length > 1 &&
+          consecutiveResolveFailuresRef.current <= 3 &&
+          !dspRef.current.offlineMode;
+
+        if (shouldAutoSkip) {
+          let nextIdx = -1;
+          if (stateRef.current.shuffle && queue.length > 1) {
+            const pool = queue.map((_, i) => i).filter((i) => i !== index);
+            nextIdx = pool[Math.floor(Math.random() * pool.length)] ?? -1;
+          } else if (index + 1 < queue.length) {
+            nextIdx = index + 1;
+          } else if (stateRef.current.repeatMode === 'all') {
+            nextIdx = 0;
+          }
+
+          if (nextIdx >= 0 && nextIdx !== index) {
+            setState((prev) => ({
+              ...prev,
+              isPlaying: false,
+              isBuffering: true,
+              error: 'Track unavailable — skipping to next...',
+            }));
+            autoSkipTimerRef.current = window.setTimeout(() => {
+              autoSkipTimerRef.current = null;
+              if (requestTokenRef.current !== token) return;
+              startAtIndexRef.current(nextIdx, queue);
+            }, 1200);
+            return;
+          }
+        }
+
         needsResolveRef.current = true;
         pendingSeekMsRef.current = resumeSeekMs;
         setState((prev) => ({
@@ -993,6 +1041,7 @@ export function usePlayer(
         0,
         queue.findIndex((t) => t.videoId === track.videoId),
       );
+      consecutiveResolveFailuresRef.current = 0;
       startAtIndex(idx, queue);
 
       if (opts?.repeatMode !== undefined || opts?.shuffle !== undefined) {

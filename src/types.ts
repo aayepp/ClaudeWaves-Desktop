@@ -218,6 +218,7 @@ export interface LibraryData {
 }
 
 export interface ResolvedStream {
+  resolvedVideoId?: string;
   url: string;
   proxyUrl?: string;
   mimeType: string;

@@ -123,10 +123,11 @@ async function getWebConfig(force = false) {
     const visitorData = html.match(/"VISITOR_DATA":"([^"]+)"/)?.[1] || '';
     const clientVersion =
       html.match(/"INNERTUBE_CLIENT_VERSION":"([^"]+)"/)?.[1] || FALLBACK_WEB_VERSION;
-    cachedConfig = { visitorData, clientVersion, fetchedAt: now };
+    const gl = html.match(/"GL":"([A-Z]{2})"/)?.[1] || 'US';
+    cachedConfig = { visitorData, clientVersion, gl, fetchedAt: now };
     return cachedConfig;
   } catch {
-    return cachedConfig || { visitorData: '', clientVersion: FALLBACK_WEB_VERSION, fetchedAt: now };
+    return cachedConfig || { visitorData: '', clientVersion: FALLBACK_WEB_VERSION, gl: 'US', fetchedAt: now };
   }
 }
 
@@ -138,7 +139,7 @@ async function postInnerTube(endpoint, bodyExtra) {
         clientName: 'WEB_REMIX',
         clientVersion: cfg.clientVersion,
         hl: 'en',
-        gl: 'US',
+        gl: cfg.gl || 'US',
         ...(cfg.visitorData ? { visitorData: cfg.visitorData } : {}),
       },
     },
@@ -170,8 +171,184 @@ function parseExpireMs(url) {
   return m ? Number(m[1]) * 1000 : Date.now() + 3600 * 1000;
 }
 
+function normalizeTrackText(str) {
+  return String(str || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9\u0400-\u04ff\u3040-\u30ff\u4e00-\u9faf\uac00-\ud7af]+/g, ' ')
+    .trim();
+}
+
+function parseDurationMsStr(raw) {
+  const clean = String(raw || '').trim();
+  if (!/^\d{1,2}:\d{2}(:\d{2})?$/.test(clean)) return 0;
+  const parts = clean.split(':').map(Number);
+  if (parts.length === 2) return (parts[0] * 60 + parts[1]) * 1000;
+  if (parts.length === 3) return (parts[0] * 3600 + parts[1] * 60 + parts[2]) * 1000;
+  return 0;
+}
+
+function extractSongSearchCandidates(data) {
+  const results = [];
+  walkJson(data, (node) => {
+    const item = node.musicResponsiveListItemRenderer;
+    if (!item) return;
+    let vid = item?.playlistItemData?.videoId || '';
+    if (!vid) {
+      walkJson(item, (sub) => {
+        if (!vid && typeof sub?.watchEndpoint?.videoId === 'string' && sub.watchEndpoint.videoId.length === 11) {
+          vid = sub.watchEndpoint.videoId;
+        }
+      });
+    }
+    if (!vid || vid.length !== 11) return;
+    const cols = Array.isArray(item.flexColumns) ? item.flexColumns : [];
+    const candTitle = runsToText(cols[0]?.musicResponsiveListItemFlexColumnRenderer?.text);
+    if (!candTitle) return;
+    const metaRuns = cols[1]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs || [];
+    const parts = metaRuns
+      .map((r) => String(r?.text || '').trim())
+      .filter((t) => t && t !== '•' && t !== '·' && !/^song|video$/i.test(t));
+    let durationMs = 0;
+    const info = [];
+    for (const p of parts) {
+      const d = parseDurationMsStr(p);
+      if (d > 0 && durationMs === 0) durationMs = d;
+      else if (!/plays|views/i.test(p)) info.push(p);
+    }
+    if (durationMs === 0 && item.fixedColumns?.[0]) {
+      durationMs = parseDurationMsStr(
+        runsToText(item.fixedColumns[0]?.musicResponsiveListItemFixedColumnRenderer?.text),
+      );
+    }
+    results.push({
+      videoId: vid,
+      title: candTitle,
+      artist: info[0] || '',
+      durationMs,
+    });
+  });
+  return results;
+}
+
+const VARIANT_MISMATCH_TERMS = [
+  'karaoke',
+  'instrumental',
+  'cover',
+  'slowed',
+  'reverb',
+  'nightcore',
+  '8d',
+  'live',
+  'remix',
+];
+
+function scoreReplacementCandidate(cand, origTitle, origArtist, origDurationMs = 0) {
+  const cleanOrig = normalizeTrackText(cleanSearchTitle(origTitle) || origTitle);
+  const cleanCand = normalizeTrackText(cleanSearchTitle(cand.title) || cand.title);
+  if (!cleanOrig || !cleanCand) return -999;
+
+  let titleScore = 0;
+  if (cleanCand === cleanOrig) {
+    titleScore = 120;
+  } else if (cleanCand.includes(cleanOrig) || cleanOrig.includes(cleanCand)) {
+    titleScore = 65;
+  } else {
+    const origTokens = cleanOrig.split(/\s+/).filter((t) => t.length >= 2);
+    const candTokens = new Set(cleanCand.split(/\s+/).filter((t) => t.length >= 2));
+    if (origTokens.length > 0) {
+      const hit = origTokens.filter((t) => candTokens.has(t)).length;
+      titleScore = Math.round((hit / origTokens.length) * 70);
+    }
+  }
+  if (titleScore < 40) return -999;
+
+  let score = titleScore;
+  const origPrimaryArtist = normalizeTrackText(
+    String(origArtist || '').split(/[,&•×/]|feat\.?|ft\.?/i)[0],
+  );
+  const candArtistNorm = normalizeTrackText(cand.artist);
+  const candTitleNorm = normalizeTrackText(cand.title);
+  if (origPrimaryArtist) {
+    const artistTokens = origPrimaryArtist.split(/\s+/).filter((t) => t.length >= 2);
+    if (
+      candArtistNorm.includes(origPrimaryArtist) ||
+      origPrimaryArtist.includes(candArtistNorm) ||
+      candTitleNorm.includes(origPrimaryArtist) ||
+      (artistTokens.length > 0 && artistTokens.every((t) => candArtistNorm.includes(t) || candTitleNorm.includes(t)))
+    ) {
+      score += 60;
+    } else if (!artistTokens.some((t) => candArtistNorm.includes(t))) {
+      score -= 45;
+    }
+  }
+
+  if (origDurationMs > 0 && cand.durationMs > 0) {
+    const diff = Math.abs(cand.durationMs - origDurationMs);
+    if (diff <= 5000) score += 40;
+    else if (diff <= 15000) score += 15;
+    else if (diff > 45000) score -= 45;
+  }
+
+  const origFull = normalizeTrackText(origTitle);
+  const candFull = normalizeTrackText(cand.title);
+  for (const term of VARIANT_MISMATCH_TERMS) {
+    const re = new RegExp(`\\b${term}\\b`, 'i');
+    if (re.test(candFull) && !re.test(origFull)) {
+      score -= 70;
+    }
+  }
+
+  return score;
+}
+
+async function findLiveReplacementCandidates(title, artist, durationMs, deadVideoId) {
+  const cleanTitle = cleanSearchTitle(title) || String(title || '').trim();
+  const cleanArtist = String(artist || '').trim();
+  if (!cleanTitle) return [];
+  const query = `${cleanTitle} ${cleanArtist}`.trim();
+
+  const scorePool = (pool) => {
+    const byId = new Map();
+    for (const cand of pool) {
+      if (!cand?.videoId || cand.videoId === deadVideoId) continue;
+      const sc = scoreReplacementCandidate(cand, title, artist, durationMs);
+      if (sc < 60) continue;
+      const prev = byId.get(cand.videoId);
+      if (!prev || sc > prev.score) byId.set(cand.videoId, { ...cand, score: sc });
+    }
+    return Array.from(byId.values()).sort((a, b) => b.score - a.score).slice(0, 3);
+  };
+
+  try {
+    const songRes = await postInnerTube('search', {
+      query,
+      params: 'EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D',
+    });
+    const ranked = scorePool(extractSongSearchCandidates(songRes));
+    if (ranked.length > 0) return ranked;
+  } catch {
+    // Fall through to unfiltered search
+  }
+
+  try {
+    const broadRes = await postInnerTube('search', { query });
+    return scorePool(extractSongSearchCandidates(broadRes));
+  } catch {
+    return [];
+  }
+}
+
 async function resolveAudioStream(videoId, forceRefresh = false, opts = {}) {
-  const { excludeClient = '', preferredItag = 0 } = opts || {};
+  const {
+    excludeClient = '',
+    preferredItag = 0,
+    title = '',
+    artist = '',
+    durationMs = 0,
+    skipReplacement = false,
+  } = opts || {};
   if (excludeClient) {
     markClientFailed(videoId, excludeClient);
     streamCache.delete(videoId);
@@ -181,7 +358,7 @@ async function resolveAudioStream(videoId, forceRefresh = false, opts = {}) {
   const now = Date.now();
   if (!forceRefresh) {
     const cached = streamCache.get(videoId);
-    if (cached && cached.expiresAtMs - now > 120_000 && !isClientCooledDown(videoId, cached.clientId)) {
+    if (cached && cached.expiresAtMs - now > 120_000 && !isClientCooledDown(cached.videoId, cached.clientId)) {
       return cached;
     }
   } else {
@@ -191,14 +368,14 @@ async function resolveAudioStream(videoId, forceRefresh = false, opts = {}) {
   let cfg = await getWebConfig(forceRefresh);
   const errors = [];
 
-  const tryClient = async (client, activeCfg) => {
+  const tryClient = async (client, activeCfg, omitVisitorData = false) => {
     const headers = {
       'Content-Type': 'application/json',
       'User-Agent': client.userAgent,
       'X-YouTube-Client-Name': client.clientId,
       'X-YouTube-Client-Version': client.version,
     };
-    if (activeCfg.visitorData) headers['X-Goog-Visitor-Id'] = activeCfg.visitorData;
+    if (!omitVisitorData && activeCfg.visitorData) headers['X-Goog-Visitor-Id'] = activeCfg.visitorData;
 
     const res = await fetch(
       `https://youtubei.googleapis.com/youtubei/v1/player?key=${client.apiKey}&prettyPrint=false`,
@@ -214,8 +391,8 @@ async function resolveAudioStream(videoId, forceRefresh = false, opts = {}) {
               clientName: client.name,
               clientVersion: client.version,
               hl: 'en',
-              gl: 'US',
-              ...(activeCfg.visitorData ? { visitorData: activeCfg.visitorData } : {}),
+              gl: activeCfg.gl || 'US',
+              ...(!omitVisitorData && activeCfg.visitorData ? { visitorData: activeCfg.visitorData } : {}),
               ...client.extra,
             },
           },
@@ -223,6 +400,9 @@ async function resolveAudioStream(videoId, forceRefresh = false, opts = {}) {
       },
     );
     if (!res.ok) {
+      if (client.name === 'VISIONOS' && res.status === 400 && !omitVisitorData && activeCfg.visitorData) {
+        return tryClient(client, activeCfg, true);
+      }
       errors.push(`${client.id}: HTTP ${res.status}`);
       return null;
     }
@@ -316,6 +496,22 @@ async function resolveAudioStream(videoId, forceRefresh = false, opts = {}) {
       if (resolved) return resolved;
     } catch (err) {
       errors.push(`${client.id}: ${err?.message || 'err'}`);
+    }
+  }
+
+  // Pass 3: Dead/retired videoId self-healing — locate a live matching YT Music upload for the same song
+  if (!skipReplacement && title) {
+    const replacements = await findLiveReplacementCandidates(title, artist, durationMs, videoId);
+    for (const cand of replacements) {
+      try {
+        const liveResolved = await resolveAudioStream(cand.videoId, false, { skipReplacement: true });
+        const healed = { ...liveResolved, replacedFrom: videoId };
+        streamCache.set(videoId, healed);
+        streamCache.set(liveResolved.videoId, liveResolved);
+        return healed;
+      } catch {
+        // Try next candidate
+      }
     }
   }
 
@@ -601,7 +797,7 @@ async function resolveVideoStream(
                   clientName: client.name,
                   clientVersion: client.version,
                   hl: 'en',
-                  gl: 'US',
+                  gl: cfg.gl || 'US',
                   ...(cfg.visitorData ? { visitorData: cfg.visitorData } : {}),
                   ...client.extra,
                 },
@@ -1138,18 +1334,27 @@ async function handleApiRequest(req, res) {
     const videoId = parsed.searchParams.get('videoId') ?? '';
     const forceRefresh = parsed.searchParams.get('refresh') === '1';
     const excludeClient = parsed.searchParams.get('exclude') ?? '';
+    const title = parsed.searchParams.get('title') ?? '';
+    const artist = parsed.searchParams.get('artist') ?? '';
+    const durationMs = Number(parsed.searchParams.get('durationMs') ?? '0') || 0;
     if (!videoId) {
       sendJson(res, 400, { error: 'Missing videoId' });
       return true;
     }
-    const resolved = await resolveAudioStream(videoId, forceRefresh, { excludeClient });
+    const resolved = await resolveAudioStream(videoId, forceRefresh, {
+      excludeClient,
+      title,
+      artist,
+      durationMs,
+    });
     sendJson(res, 200, {
+      resolvedVideoId: resolved.videoId,
       url: resolved.url,
       mimeType: resolved.mimeType,
       bitrateKbps: resolved.bitrateKbps,
-      source: resolved.source,
+      source: resolved.replacedFrom ? `${resolved.source} • Auto-Matched` : resolved.source,
       clientId: resolved.clientId,
-      proxyUrl: `/api/audio-proxy?videoId=${encodeURIComponent(videoId)}&v=${Date.now()}`,
+      proxyUrl: `/api/audio-proxy?videoId=${encodeURIComponent(resolved.videoId)}&v=${Date.now()}`,
     });
     return true;
   }

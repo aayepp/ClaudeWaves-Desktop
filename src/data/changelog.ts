@@ -1,4 +1,4 @@
-export const APP_VERSION = '1.0.2';
+export const APP_VERSION = '1.0.3';
 export const CLAUDEWAVES_REPO_URL = 'https://github.com/aayepp/ClaudeWaves-Desktop';
 export const CLAUDEWAVES_RELEASES_URL = 'https://github.com/aayepp/ClaudeWaves-Desktop/releases/latest';
 
@@ -12,6 +12,15 @@ export interface ChangelogRelease {
 }
 
 export const DESKTOP_CHANGELOG: ChangelogRelease[] = [
+  {
+    version: '1.0.3',
+    date: '2026-12-18',
+    summary: 'Auto-Heal Dead/Replaced YouTube Music Track IDs & Dynamic Region Detection.',
+    fixed: [
+      'Added automatic replacement search & scoring when a saved library/liked videoId returns UNPLAYABLE/removed on YouTube Music, resolving and playing the active official upload seamlessly.',
+      'Detected user region GL dynamically from YouTube Music instead of hardcoding US, cleared stale visitorData on VISIONOS HTTP 400 fallback, and added guarded auto-skip (up to 3 tracks) if a stream still cannot resolve.',
+    ],
+  },
   {
     version: '1.0.2',
     date: '2026-12-18',
