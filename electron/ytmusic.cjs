@@ -22,20 +22,7 @@ const CHUNK_BYTES = 512 * 1024; // 512 KB bounded range (matches Android Chunked
 
 const PLAYER_CLIENTS = [
   {
-    name: 'VISIONOS',
-    version: '0.1',
-    clientId: '101',
-    apiKey: 'AIzaSyB-63vPrdThhKuerbB2N_l7Kwwcxj6yUAc',
-    userAgent:
-      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15',
-    extra: {
-      osName: 'visionOS',
-      osVersion: '1.3.21O771',
-      deviceMake: 'Apple',
-      deviceModel: 'RealityDevice14,1',
-    },
-  },
-  {
+    id: 'ANDROID_VR_1_65',
     name: 'ANDROID_VR',
     version: '1.65.10',
     clientId: '28',
@@ -51,6 +38,7 @@ const PLAYER_CLIENTS = [
     },
   },
   {
+    id: 'ANDROID_VR_1_60',
     name: 'ANDROID_VR',
     version: '1.60.19',
     clientId: '28',
@@ -66,6 +54,7 @@ const PLAYER_CLIENTS = [
     },
   },
   {
+    id: 'ANDROID_CREATOR',
     name: 'ANDROID_CREATOR',
     version: '24.32.100',
     clientId: '14',
@@ -77,11 +66,48 @@ const PLAYER_CLIENTS = [
       osVersion: '13',
     },
   },
+  {
+    id: 'VISIONOS_0_1',
+    name: 'VISIONOS',
+    version: '0.1',
+    clientId: '101',
+    apiKey: 'AIzaSyB-63vPrdThhKuerbB2N_l7Kwwcxj6yUAc',
+    userAgent:
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15',
+    extra: {
+      osName: 'visionOS',
+      osVersion: '1.3.21O771',
+      deviceMake: 'Apple',
+      deviceModel: 'RealityDevice14,1',
+    },
+  },
 ];
 
 let cachedConfig = null; // { visitorData, clientVersion, fetchedAt }
-const streamCache = new Map(); // videoId -> { url, userAgent, mimeType, bitrateKbps, contentLength, itag, source, expiresAtMs }
+const streamCache = new Map(); // videoId -> { url, userAgent, mimeType, bitrateKbps, contentLength, itag, source, clientId, expiresAtMs }
 const videoStreamCache = new Map(); // `${videoId}|${height}` -> { url, userAgent, mimeType, height, contentLength, availableHeights, source, expiresAtMs }
+const failedClientUntil = new Map(); // `${videoId}|${clientId}` -> expiry epoch ms
+const CLIENT_FAILURE_COOLDOWN_MS = 5 * 60_000;
+
+function markClientFailed(videoId, clientId) {
+  if (!videoId || !clientId) return;
+  const now = Date.now();
+  for (const [k, until] of failedClientUntil.entries()) {
+    if (until <= now) failedClientUntil.delete(k);
+  }
+  failedClientUntil.set(`${videoId}|${clientId}`, now + CLIENT_FAILURE_COOLDOWN_MS);
+}
+
+function isClientCooledDown(videoId, clientId) {
+  const key = `${videoId}|${clientId}`;
+  const until = failedClientUntil.get(key);
+  if (!until) return false;
+  if (until <= Date.now()) {
+    failedClientUntil.delete(key);
+    return false;
+  }
+  return true;
+}
 
 async function getWebConfig(force = false) {
   const now = Date.now();
@@ -144,106 +170,152 @@ function parseExpireMs(url) {
   return m ? Number(m[1]) * 1000 : Date.now() + 3600 * 1000;
 }
 
-async function resolveAudioStream(videoId, forceRefresh = false) {
+async function resolveAudioStream(videoId, forceRefresh = false, opts = {}) {
+  const { excludeClient = '', preferredItag = 0 } = opts || {};
+  if (excludeClient) {
+    markClientFailed(videoId, excludeClient);
+    streamCache.delete(videoId);
+    forceRefresh = true;
+  }
+
   const now = Date.now();
   if (!forceRefresh) {
     const cached = streamCache.get(videoId);
-    if (cached && cached.expiresAtMs - now > 120_000) {
+    if (cached && cached.expiresAtMs - now > 120_000 && !isClientCooledDown(videoId, cached.clientId)) {
       return cached;
+    }
+  } else {
+    streamCache.delete(videoId);
+  }
+
+  let cfg = await getWebConfig(forceRefresh);
+  const errors = [];
+
+  const tryClient = async (client, activeCfg) => {
+    const headers = {
+      'Content-Type': 'application/json',
+      'User-Agent': client.userAgent,
+      'X-YouTube-Client-Name': client.clientId,
+      'X-YouTube-Client-Version': client.version,
+    };
+    if (activeCfg.visitorData) headers['X-Goog-Visitor-Id'] = activeCfg.visitorData;
+
+    const res = await fetch(
+      `https://youtubei.googleapis.com/youtubei/v1/player?key=${client.apiKey}&prettyPrint=false`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          videoId,
+          contentCheckOk: true,
+          racyCheckOk: true,
+          context: {
+            client: {
+              clientName: client.name,
+              clientVersion: client.version,
+              hl: 'en',
+              gl: 'US',
+              ...(activeCfg.visitorData ? { visitorData: activeCfg.visitorData } : {}),
+              ...client.extra,
+            },
+          },
+        }),
+      },
+    );
+    if (!res.ok) {
+      errors.push(`${client.id}: HTTP ${res.status}`);
+      return null;
+    }
+
+    const root = await res.json();
+    const status = root?.playabilityStatus?.status;
+    const allAudio = (root?.streamingData?.adaptiveFormats || []).filter(
+      (f) => typeof f.mimeType === 'string' && f.mimeType.startsWith('audio/') && typeof f.url === 'string',
+    );
+    if (!allAudio.length) {
+      errors.push(`${client.id}: ${status || 'no formats'}`);
+      return null;
+    }
+
+    // Electron Chromium builds reliably decode open-source Opus/WebM; avoid proprietary AAC unless no WebM exists
+    const openAudio = allAudio.filter(
+      (f) => f.mimeType.includes('webm') || f.mimeType.includes('opus') || f.mimeType.includes('ogg'),
+    );
+    const formats = openAudio.length > 0 ? openAudio : allAudio;
+
+    formats.sort((a, b) => {
+      const score = (f) =>
+        (preferredItag && Number(f.itag) === preferredItag ? 1_000_000 : 0) +
+        (Number(f.bitrate) || 0) +
+        (f.mimeType.includes('opus') ? 50_000 : f.mimeType.includes('webm') ? 30_000 : 0);
+      return score(b) - score(a);
+    });
+
+    const best = formats[0];
+    const probe = await fetch(best.url, {
+      headers: {
+        'User-Agent': client.userAgent,
+        Range: 'bytes=0-1023',
+      },
+    });
+    if (probe.status !== 206 && probe.status !== 200) {
+      errors.push(`${client.id}: probe HTTP ${probe.status}`);
+      return null;
+    }
+    await probe.arrayBuffer().catch(() => {});
+
+    const rangeTotal = probe.headers.get('content-range')?.split('/')?.[1];
+    const contentLength = Number(best.contentLength || rangeTotal || 0);
+
+    const resolved = {
+      videoId,
+      url: best.url,
+      userAgent: client.userAgent,
+      mimeType: best.mimeType.split(';')[0] || 'audio/webm',
+      bitrateKbps: Math.max(64, Math.round((Number(best.bitrate) || 128000) / 1000)),
+      contentLength,
+      itag: Number(best.itag) || 0,
+      source: client.name,
+      clientId: client.id,
+      expiresAtMs: parseExpireMs(best.url),
+    };
+    streamCache.set(videoId, resolved);
+    return resolved;
+  };
+
+  // Pass 1: active non-cooled-down clients
+  const primaryClients = PLAYER_CLIENTS.filter((c) => !isClientCooledDown(videoId, c.id));
+  const cooledClients = PLAYER_CLIENTS.filter((c) => isClientCooledDown(videoId, c.id));
+
+  for (const client of primaryClients) {
+    try {
+      const resolved = await tryClient(client, cfg);
+      if (resolved) return resolved;
+    } catch (err) {
+      errors.push(`${client.id}: ${err?.message || 'err'}`);
     }
   }
 
-  const cfg = await getWebConfig();
-  const errors = [];
+  // If visitorData may have gone stale, force-refresh config once and retry primary clients
+  if (!forceRefresh && errors.some((e) => e.includes('LOGIN_REQUIRED') || e.includes('403'))) {
+    cfg = await getWebConfig(true);
+    for (const client of primaryClients) {
+      try {
+        const resolved = await tryClient(client, cfg);
+        if (resolved) return resolved;
+      } catch (err) {
+        errors.push(`${client.id}(cfg): ${err?.message || 'err'}`);
+      }
+    }
+  }
 
-  for (const client of PLAYER_CLIENTS) {
+  // Pass 2: cooled-down fallback clients only if every primary client failed
+  for (const client of cooledClients) {
     try {
-      const headers = {
-        'Content-Type': 'application/json',
-        'User-Agent': client.userAgent,
-        'X-YouTube-Client-Name': client.clientId,
-        'X-YouTube-Client-Version': client.version,
-      };
-      if (cfg.visitorData) headers['X-Goog-Visitor-Id'] = cfg.visitorData;
-
-      const res = await fetch(
-        `https://youtubei.googleapis.com/youtubei/v1/player?key=${client.apiKey}&prettyPrint=false`,
-        {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({
-            videoId,
-            contentCheckOk: true,
-            racyCheckOk: true,
-            context: {
-              client: {
-                clientName: client.name,
-                clientVersion: client.version,
-                hl: 'en',
-                gl: 'US',
-                ...(cfg.visitorData ? { visitorData: cfg.visitorData } : {}),
-                ...client.extra,
-              },
-            },
-          }),
-        },
-      );
-      if (!res.ok) {
-        errors.push(`${client.name}: HTTP ${res.status}`);
-        continue;
-      }
-
-      const root = await res.json();
-      const status = root?.playabilityStatus?.status;
-      const formats = (root?.streamingData?.adaptiveFormats || []).filter(
-        (f) => typeof f.mimeType === 'string' && f.mimeType.startsWith('audio/') && typeof f.url === 'string',
-      );
-      if (!formats.length) {
-        errors.push(`${client.name}: ${status || 'no formats'}`);
-        continue;
-      }
-
-      // Rank Opus (itag 251) first, then high-bitrate AAC (itag 140)
-      formats.sort((a, b) => {
-        const score = (f) =>
-          (Number(f.bitrate) || 0) + (f.mimeType.includes('opus') ? 50_000 : f.mimeType.includes('mp4') ? 25_000 : 0);
-        return score(b) - score(a);
-      });
-
-      const best = formats[0];
-
-      // Byte-probe first 1 KB with bounded Range + matching User-Agent before accepting
-      const probe = await fetch(best.url, {
-        headers: {
-          'User-Agent': client.userAgent,
-          Range: 'bytes=0-1023',
-        },
-      });
-      if (probe.status !== 206 && probe.status !== 200) {
-        errors.push(`${client.name}: probe HTTP ${probe.status}`);
-        continue;
-      }
-      // Consume tiny probe body to free socket
-      await probe.arrayBuffer().catch(() => {});
-
-      const rangeTotal = probe.headers.get('content-range')?.split('/')?.[1];
-      const contentLength = Number(best.contentLength || rangeTotal || 0);
-
-      const resolved = {
-        videoId,
-        url: best.url,
-        userAgent: client.userAgent,
-        mimeType: best.mimeType.split(';')[0] || 'audio/webm',
-        bitrateKbps: Math.max(64, Math.round((Number(best.bitrate) || 128000) / 1000)),
-        contentLength,
-        itag: Number(best.itag) || 0,
-        source: client.name,
-        expiresAtMs: parseExpireMs(best.url),
-      };
-      streamCache.set(videoId, resolved);
-      return resolved;
+      const resolved = await tryClient(client, cfg);
+      if (resolved) return resolved;
     } catch (err) {
-      errors.push(`${client.name}: ${err?.message || 'err'}`);
+      errors.push(`${client.id}: ${err?.message || 'err'}`);
     }
   }
 
@@ -747,7 +819,7 @@ async function fetchChunkWithRetry(streamRef, fetcher, pos, chunkEnd, externalSi
   const hit = getCachedChunk(getKey());
   if (hit) return hit;
 
-  const backoffs = [200, 500];
+  const backoffs = [250, 600];
   let retryCount = 0;
 
   while (retryCount < 3) {
@@ -756,7 +828,7 @@ async function fetchChunkWithRetry(streamRef, fetcher, pos, chunkEnd, externalSi
     const controller = new AbortController();
     const onExternalAbort = () => controller.abort();
     externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
-    const timeoutId = setTimeout(() => controller.abort(), 12_000);
+    const timeoutId = setTimeout(() => controller.abort(), 20_000);
 
     try {
       const upstream = await fetch(streamRef.current.url, {
@@ -769,8 +841,23 @@ async function fetchChunkWithRetry(streamRef, fetcher, pos, chunkEnd, externalSi
 
       if ((upstream.status === 403 || upstream.status === 410) && !streamRef.refreshedOnce) {
         streamRef.refreshedOnce = true;
+        const prevStream = streamRef.current;
+        if (prevStream.clientId) {
+          markClientFailed(prevStream.videoId, prevStream.clientId);
+        }
         try {
-          streamRef.current = await fetcher(true);
+          const nextStream = await fetcher(true, {
+            excludeClient: prevStream.clientId || '',
+            preferredItag: prevStream.itag || 0,
+          });
+          // Never splice a differently sized encode into an already-committed HTTP Content-Length response
+          if (
+            prevStream.contentLength > 0 &&
+            (nextStream.itag !== prevStream.itag || nextStream.contentLength !== prevStream.contentLength)
+          ) {
+            return null;
+          }
+          streamRef.current = nextStream;
           continue;
         } catch {
           return null;
@@ -778,7 +865,7 @@ async function fetchChunkWithRetry(streamRef, fetcher, pos, chunkEnd, externalSi
       }
 
       if (upstream.status >= 500 && retryCount < 2) {
-        await new Promise((r) => setTimeout(r, backoffs[retryCount] || 500));
+        await new Promise((r) => setTimeout(r, backoffs[retryCount] || 600));
         retryCount += 1;
         continue;
       }
@@ -802,7 +889,7 @@ async function fetchChunkWithRetry(streamRef, fetcher, pos, chunkEnd, externalSi
     } catch {
       if (externalSignal?.aborted) return null;
       if (retryCount < 2) {
-        await new Promise((r) => setTimeout(r, backoffs[retryCount] || 500));
+        await new Promise((r) => setTimeout(r, backoffs[retryCount] || 600));
         retryCount += 1;
         continue;
       }
@@ -837,6 +924,7 @@ async function handleChunkedProxy(req, res, fetcher) {
   if (total > 0 && start >= total) {
     res.statusCode = 416;
     res.setHeader('Content-Range', `bytes */${total}`);
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     res.end();
     return;
   }
@@ -845,6 +933,7 @@ async function handleChunkedProxy(req, res, fetcher) {
   res.statusCode = isPartial && total > 0 ? 206 : 200;
   res.setHeader('Content-Type', streamRef.current.mimeType);
   res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
   if (total > 0) {
     res.setHeader('Content-Length', String(lengthToServe));
     if (isPartial) {
@@ -863,6 +952,8 @@ async function handleChunkedProxy(req, res, fetcher) {
     closed = true;
     sessionAbort.abort();
   };
+  req.on('aborted', abortAll);
+  res.on('error', abortAll);
   res.on('close', () => {
     if (!res.writableFinished) abortAll();
   });
@@ -882,30 +973,33 @@ async function handleChunkedProxy(req, res, fetcher) {
 
       if (closed || res.writableEnded || !buf || buf.length === 0) break;
 
-      const nextPos = pos + buf.length;
-      if (!closed && (total <= 0 || nextPos <= end) && !(total <= 0 && buf.length < CHUNK_BYTES)) {
-        const nextEnd = total > 0 ? Math.min(end, nextPos + CHUNK_BYTES - 1) : nextPos + CHUNK_BYTES - 1;
-        pendingPrefetch = {
-          startPos: nextPos,
-          promise: fetchChunkWithRetry(streamRef, fetcher, nextPos, nextEnd, sessionAbort.signal),
-        };
-      }
-
       const ok = res.write(buf);
-      pos = nextPos;
+      pos += buf.length;
 
+      // Wait for Chromium socket drain before prefetching next chunk so paused buffers never time out prefetches
       if (!ok && !closed) {
         await new Promise((resolve) => {
           const onFinish = () => {
             res.removeListener('drain', onFinish);
             res.removeListener('close', onFinish);
+            res.removeListener('error', onFinish);
             resolve();
           };
           res.once('drain', onFinish);
           res.once('close', onFinish);
+          res.once('error', onFinish);
         });
       }
+
       if (total <= 0 && buf.length < CHUNK_BYTES) break;
+
+      if (!closed && (total <= 0 || pos <= end)) {
+        const nextEnd = total > 0 ? Math.min(end, pos + CHUNK_BYTES - 1) : pos + CHUNK_BYTES - 1;
+        pendingPrefetch = {
+          startPos: pos,
+          promise: fetchChunkWithRetry(streamRef, fetcher, pos, nextEnd, sessionAbort.signal),
+        };
+      }
     }
   } finally {
     sessionAbort.abort();
@@ -915,7 +1009,7 @@ async function handleChunkedProxy(req, res, fetcher) {
 }
 
 async function handleChunkedAudioProxy(req, res, videoId) {
-  return handleChunkedProxy(req, res, (force) => resolveAudioStream(videoId, force));
+  return handleChunkedProxy(req, res, (force, opts) => resolveAudioStream(videoId, force, opts));
 }
 
 async function handleChunkedVideoProxy(req, res, videoId, quality) {
@@ -1042,17 +1136,20 @@ async function handleApiRequest(req, res) {
 
   if (parsed.pathname === '/api/yt/stream') {
     const videoId = parsed.searchParams.get('videoId') ?? '';
+    const forceRefresh = parsed.searchParams.get('refresh') === '1';
+    const excludeClient = parsed.searchParams.get('exclude') ?? '';
     if (!videoId) {
       sendJson(res, 400, { error: 'Missing videoId' });
       return true;
     }
-    const resolved = await resolveAudioStream(videoId);
+    const resolved = await resolveAudioStream(videoId, forceRefresh, { excludeClient });
     sendJson(res, 200, {
       url: resolved.url,
       mimeType: resolved.mimeType,
       bitrateKbps: resolved.bitrateKbps,
       source: resolved.source,
-      proxyUrl: `/api/audio-proxy?videoId=${encodeURIComponent(videoId)}`,
+      clientId: resolved.clientId,
+      proxyUrl: `/api/audio-proxy?videoId=${encodeURIComponent(videoId)}&v=${Date.now()}`,
     });
     return true;
   }

@@ -119,6 +119,11 @@ export function usePlayer(
   const needsResolveRef = useRef(false);
   const pendingSeekMsRef = useRef<number | null>(null);
   const initialSeekLockRef = useRef(false);
+  const activeStreamClientRef = useRef<string | undefined>(undefined);
+  const errorRetryCountRef = useRef(0);
+  const errorRetryTimerRef = useRef<number | null>(null);
+  const lastPlayStartedAtRef = useRef<number>(0);
+  const suppressErrorRef = useRef(false);
   const crossfadeRef = useRef(crossfadeSec);
   crossfadeRef.current = crossfadeSec;
   const dspRef = useRef<PlayerDspOptions>(dspOptions ?? DEFAULT_DSP_OPTIONS);
@@ -368,7 +373,10 @@ export function usePlayer(
       if (audioCtxRef.current?.state === 'suspended') {
         audioCtxRef.current.resume().catch(() => {});
       }
-      setState((prev) => (prev.isBuffering ? { ...prev, isBuffering: false } : prev));
+      if (errorRetryCountRef.current > 0 && performance.now() - lastPlayStartedAtRef.current > 3000) {
+        errorRetryCountRef.current = 0;
+      }
+      setState((prev) => (prev.isBuffering || prev.error ? { ...prev, isBuffering: false, error: null } : prev));
     };
     const onPause = () => setState((prev) => ({ ...prev, isPlaying: false }));
     const onWaiting = () => setState((prev) => ({ ...prev, isBuffering: true }));
@@ -395,11 +403,58 @@ export function usePlayer(
       }
     };
     const onError = () => {
+      if (suppressErrorRef.current || !el.src) return;
+      const cur = stateRef.current;
+      if (!cur.currentTrack || cur.currentIndex < 0) return;
+
+      const mediaCode = el.error?.code ?? 0;
+      // Ignore benign abort errors triggered by track switches/seeks
+      if (mediaCode === 1) return;
+
+      const resumeMs = Math.max(
+        0,
+        Math.floor((Number.isFinite(el.currentTime) ? el.currentTime : 0) * 1000) || getPlaybackPositionMs(),
+      );
+      const isOfflineSaved = dspRef.current.offlineIds.has(cur.currentTrack.videoId);
+
+      if (!isOfflineSaved && errorRetryCountRef.current < 2) {
+        const attempt = ++errorRetryCountRef.current;
+        const excludeClient = activeStreamClientRef.current;
+        const capturedToken = requestTokenRef.current;
+        const delayMs = attempt === 1 ? 350 : 900;
+
+        if (errorRetryTimerRef.current !== null) {
+          window.clearTimeout(errorRetryTimerRef.current);
+          errorRetryTimerRef.current = null;
+        }
+        setState((prev) => ({ ...prev, isBuffering: true, error: null }));
+        errorRetryTimerRef.current = window.setTimeout(() => {
+          errorRetryTimerRef.current = null;
+          if (requestTokenRef.current !== capturedToken) return;
+          const latest = stateRef.current;
+          if (!latest.currentTrack || latest.currentIndex < 0) return;
+          startAtIndexRef.current(latest.currentIndex, latest.queue, resumeMs, {
+            forceRefresh: true,
+            excludeClient,
+            isAutoRetry: true,
+          });
+        }, delayMs);
+        return;
+      }
+
+      const codeNames: Record<number, string> = {
+        2: 'NETWORK',
+        3: 'DECODE',
+        4: 'SRC_NOT_SUPPORTED',
+      };
+      const codeLabel = codeNames[mediaCode] || (mediaCode ? `ERR_${mediaCode}` : 'STREAM');
+      needsResolveRef.current = true;
+      pendingSeekMsRef.current = resumeMs;
       setState((prev) => ({
         ...prev,
         isPlaying: false,
         isBuffering: false,
-        error: 'Audio playback error — try another track or refresh stream.',
+        error: `Audio playback error (${codeLabel}) — press Play to refresh or try another track.`,
       }));
     };
 
@@ -420,9 +475,15 @@ export function usePlayer(
         window.clearTimeout(pauseFadeTimerRef.current);
         pauseFadeTimerRef.current = null;
       }
+      if (errorRetryTimerRef.current !== null) {
+        window.clearTimeout(errorRetryTimerRef.current);
+        errorRetryTimerRef.current = null;
+      }
+      suppressErrorRef.current = true;
       navigator.mediaDevices?.removeEventListener?.('devicechange', refreshOutputDevices);
       el.pause();
-      el.src = '';
+      el.removeAttribute('src');
+      el.load();
       el.removeEventListener('timeupdate', onTime);
       el.removeEventListener('play', onPlay);
       el.removeEventListener('playing', onPlaying);
@@ -707,13 +768,26 @@ export function usePlayer(
   }, []);
 
   const startAtIndex = useCallback(
-    async (index: number, queueOverride?: Track[], initialSeekMs = 0) => {
+    async (
+      index: number,
+      queueOverride?: Track[],
+      initialSeekMs = 0,
+      opts?: { forceRefresh?: boolean; excludeClient?: string; isAutoRetry?: boolean },
+    ) => {
       const queue = queueOverride ?? stateRef.current.queue;
       const track = queue[index];
       if (!track) return;
 
+      const isAutoRetry = Boolean(opts?.isAutoRetry);
       const token = ++requestTokenRef.current;
       const resumeSeekMs = Math.max(0, Math.round(initialSeekMs || 0));
+      if (errorRetryTimerRef.current !== null) {
+        window.clearTimeout(errorRetryTimerRef.current);
+        errorRetryTimerRef.current = null;
+      }
+      if (!isAutoRetry) {
+        errorRetryCountRef.current = 0;
+      }
       if (pauseFadeTimerRef.current !== null) {
         window.clearTimeout(pauseFadeTimerRef.current);
         pauseFadeTimerRef.current = null;
@@ -722,30 +796,40 @@ export function usePlayer(
         fadeGainNodeRef.current.gain.cancelScheduledValues(audioCtxRef.current.currentTime);
         fadeGainNodeRef.current.gain.setValueAtTime(1, audioCtxRef.current.currentTime);
       }
-      translatedTrackKeyRef.current = '';
       needsResolveRef.current = false;
       pendingSeekMsRef.current = null;
       initialSeekLockRef.current = resumeSeekMs > 0;
-      sponsorSegmentsRef.current = [];
-      skippedSponsorKeysRef.current.clear();
+      activeStreamClientRef.current = undefined;
       setPlaybackPositionMs(resumeSeekMs);
-      onTrackStart(track);
+
+      if (!isAutoRetry) {
+        translatedTrackKeyRef.current = '';
+        sponsorSegmentsRef.current = [];
+        skippedSponsorKeysRef.current.clear();
+        onTrackStart(track);
+      }
 
       setState((prev) => ({
         ...prev,
         queue,
         currentIndex: index,
         currentTrack: track,
-        durationMs: track.durationMs,
+        durationMs: prev.currentTrack?.videoId === track.videoId ? prev.durationMs || track.durationMs : track.durationMs,
         isBuffering: true,
         error: null,
-        streamInfo: null,
-        lyrics: { kind: 'loading' },
-        bestPart: null,
-        abLoop: { aMs: null, bMs: null },
+        streamInfo: isAutoRetry ? prev.streamInfo : null,
+        ...(isAutoRetry
+          ? {}
+          : {
+              lyrics: { kind: 'loading' as const },
+              bestPart: null,
+              abLoop: { aMs: null, bMs: null },
+            }),
       }));
 
-      loadTrackMeta(track, token);
+      if (!isAutoRetry) {
+        loadTrackMeta(track, token);
+      }
 
       try {
         const isOfflineSaved = dspRef.current.offlineIds.has(track.videoId);
@@ -753,7 +837,12 @@ export function usePlayer(
           throw new Error('Offline Mode aktif — lagu ini belum dimuat turun.');
         }
 
-        const resolved = isOfflineSaved ? null : await resolveTrackStream(track.videoId);
+        const resolved = isOfflineSaved
+          ? null
+          : await resolveTrackStream(track.videoId, {
+              refresh: opts?.forceRefresh,
+              excludeClient: opts?.excludeClient,
+            });
         if (requestTokenRef.current !== token) {
           initialSeekLockRef.current = false;
           return;
@@ -765,9 +854,14 @@ export function usePlayer(
         }
 
         ensureAudioGraph();
+        activeStreamClientRef.current = isOfflineSaved
+          ? undefined
+          : (resolved!.clientId ?? resolved!.source);
         const playableUrl = isOfflineSaved
           ? getOfflineAudioUrl(track.videoId)
           : (resolved!.proxyUrl ?? resolved!.url);
+
+        suppressErrorRef.current = true;
         audio.src = playableUrl;
         const pitch = dspRef.current.pitchSemitones || 0;
         const pitchFactor = Math.pow(2, pitch / 12);
@@ -794,6 +888,7 @@ export function usePlayer(
           audio.addEventListener('loadedmetadata', applyInitialSeek, { once: true });
         }
         audio.load();
+        suppressErrorRef.current = false;
         if (resumeSeekMs > 0 && audio.readyState >= 1) {
           applyInitialSeek();
         }
@@ -804,6 +899,7 @@ export function usePlayer(
             ? 'Offline Local • Saved Audio'
             : `${resolved!.source} • ${resolved!.mimeType.split('/')[1] ?? 'audio'} • ${resolved!.bitrateKbps} kbps`,
         }));
+        lastPlayStartedAtRef.current = performance.now();
         await audio.play();
         if (resumeSeekMs > 0 && initialSeekLockRef.current) {
           applyInitialSeek();
@@ -821,9 +917,12 @@ export function usePlayer(
           gNode.gain.setValueAtTime(1, ctx.currentTime);
         }
       } catch (err) {
+        suppressErrorRef.current = false;
         initialSeekLockRef.current = false;
         if (requestTokenRef.current !== token) return;
         const msg = err instanceof Error ? err.message : 'Failed to resolve stream';
+        needsResolveRef.current = true;
+        pendingSeekMsRef.current = resumeSeekMs;
         setState((prev) => ({
           ...prev,
           isPlaying: false,
@@ -936,7 +1035,10 @@ export function usePlayer(
     }
     if (needsResolveRef.current) {
       const seekMs = pendingSeekMsRef.current ?? getPlaybackPositionMs();
-      startAtIndex(Math.max(0, cur.currentIndex), cur.queue, seekMs);
+      startAtIndex(Math.max(0, cur.currentIndex), cur.queue, seekMs, {
+        forceRefresh: true,
+        excludeClient: activeStreamClientRef.current,
+      });
       return;
     }
     ensureAudioGraph();

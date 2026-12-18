@@ -223,6 +223,7 @@ export interface ResolvedStream {
   mimeType: string;
   bitrateKbps: number;
   source: string;
+  clientId?: string;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {

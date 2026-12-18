@@ -1,4 +1,4 @@
-export const APP_VERSION = '1.0.1';
+export const APP_VERSION = '1.0.2';
 export const CLAUDEWAVES_REPO_URL = 'https://github.com/aayepp/ClaudeWaves-Desktop';
 export const CLAUDEWAVES_RELEASES_URL = 'https://github.com/aayepp/ClaudeWaves-Desktop/releases/latest';
 
@@ -12,6 +12,16 @@ export interface ChangelogRelease {
 }
 
 export const DESKTOP_CHANGELOG: ChangelogRelease[] = [
+  {
+    version: '1.0.2',
+    date: '2026-12-18',
+    summary: 'Audio Stream Reliability Fix — Eliminate Multi-Track Playback Stops & Proxy Dropouts.',
+    fixed: [
+      'Promoted ANDROID_VR 1.65.10 as primary audio stream client with 5-minute per-client failure cooldown (demoting PO-token-prone VISIONOS to final fallback) and strict Electron-safe Opus/WebM codec selection.',
+      'Fixed chunked proxy backpressure race by awaiting socket drain before prefetching the next 512 KB chunk, added no-store Cache-Control headers, and prevented mid-response itag/content-length splicing.',
+      'Added automatic 2-attempt stream refresh and exact-position resume on transient audio playback errors without resetting lyrics or queue.',
+    ],
+  },
   {
     version: '1.0.1',
     date: '2026-11-25',

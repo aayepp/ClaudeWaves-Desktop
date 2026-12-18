@@ -327,11 +327,17 @@ export async function fetchUpNextRadio(videoId: string): Promise<Track[]> {
   return dedupeTracks(tracks).filter((t) => t.videoId !== videoId);
 }
 
-export async function resolveTrackStream(videoId: string): Promise<ResolvedStream> {
+export async function resolveTrackStream(
+  videoId: string,
+  opts?: { refresh?: boolean; excludeClient?: string },
+): Promise<ResolvedStream> {
   if (isTauri()) {
     return tauriInvoke<ResolvedStream>('yt_resolve_stream', { videoId });
   }
-  const res = await fetch(`/api/yt/stream?videoId=${encodeURIComponent(videoId)}`);
+  const qs = new URLSearchParams({ videoId });
+  if (opts?.refresh) qs.set('refresh', '1');
+  if (opts?.excludeClient) qs.set('exclude', opts.excludeClient);
+  const res = await fetch(`/api/yt/stream?${qs.toString()}`);
   const data = (await res.json()) as ResolvedStream & { error?: string };
   if (!res.ok || data.error) {
     throw new Error(data.error || `Stream HTTP ${res.status}`);
